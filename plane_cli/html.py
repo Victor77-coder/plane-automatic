@@ -97,6 +97,134 @@ def section_html(sections: dict[str, str], *names: str) -> str | None:
     return None
 
 
+_INLINE_RE = re.compile(
+    r"\[([^\]\n]+)\]\(([^)\s]+)\)"
+    r"|`([^`\n]+)`"
+    r"|\*\*([^*\n]+)\*\*"
+    r"|__([^_\n]+)__"
+    r"|(?<!\*)\*([^*\n]+)\*(?!\*)"
+    r"|(?<!_)_([^_\n]+)_(?!_)"
+)
+_UL_RE = re.compile(r"^\s*[-*]\s+(.*\S)\s*$")
+_OL_RE = re.compile(r"^\s*\d+\.\s+(.*\S)\s*$")
+_HEADING_RE = re.compile(r"^(#{1,3})\s+(.*\S)\s*$")
+
+
+def _safe_href(url: str) -> str | None:
+    cleaned = url.strip()
+    lowered = cleaned.lower()
+    if lowered.startswith(("http://", "https://", "mailto:")):
+        return cleaned
+    if cleaned.startswith("/") and not cleaned.startswith("//"):
+        return cleaned
+    return None
+
+
+def _inline(raw: str) -> str:
+    parts: list[str] = []
+    pos = 0
+    for match in _INLINE_RE.finditer(raw):
+        parts.append(html.escape(raw[pos : match.start()]))
+        if match.group(1) is not None:
+            href = _safe_href(match.group(2))
+            if href is None:
+                parts.append(html.escape(match.group(0)))
+            else:
+                parts.append(
+                    f'<a href="{html.escape(href, quote=True)}">{html.escape(match.group(1))}</a>'
+                )
+        elif match.group(3) is not None:
+            parts.append(f"<code>{html.escape(match.group(3))}</code>")
+        elif match.group(4) is not None:
+            parts.append(f"<strong>{html.escape(match.group(4))}</strong>")
+        elif match.group(5) is not None:
+            parts.append(f"<strong>{html.escape(match.group(5))}</strong>")
+        elif match.group(6) is not None:
+            parts.append(f"<em>{html.escape(match.group(6))}</em>")
+        else:
+            parts.append(f"<em>{html.escape(match.group(7) or '')}</em>")
+        pos = match.end()
+    parts.append(html.escape(raw[pos:]))
+    return "".join(parts)
+
+
+def _inline_breaks(raw: str) -> str:
+    return "<br>".join(_inline(line) for line in raw.split("\n"))
+
+
+def _classify_text_block(text: str) -> tuple[str, object]:
+    lines = text.split("\n")
+    if len(lines) == 1:
+        heading = _HEADING_RE.match(lines[0])
+        if heading:
+            return "heading", (len(heading.group(1)), heading.group(2).strip())
+    if all(_UL_RE.match(line) for line in lines):
+        return "ul", [match.group(1).strip() for match in (_UL_RE.match(line) for line in lines) if match]
+    if all(_OL_RE.match(line) for line in lines):
+        return "ol", [match.group(1).strip() for match in (_OL_RE.match(line) for line in lines) if match]
+    return "paragraph", text
+
+
+def _markdown_blocks(raw: str) -> list[tuple[str, object]]:
+    lines = raw.split("\n")
+    blocks: list[tuple[str, object]] = []
+    paragraph: list[str] = []
+
+    def flush_paragraph() -> None:
+        nonlocal paragraph
+        text = "\n".join(paragraph).strip("\n")
+        paragraph = []
+        if text.strip():
+            blocks.append(_classify_text_block(text))
+
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("```"):
+            flush_paragraph()
+            index += 1
+            code_lines: list[str] = []
+            while index < len(lines) and not lines[index].startswith("```"):
+                code_lines.append(lines[index])
+                index += 1
+            if index < len(lines) and lines[index].startswith("```"):
+                index += 1
+            blocks.append(("code", "\n".join(code_lines)))
+            continue
+        if not line.strip():
+            flush_paragraph()
+            index += 1
+            continue
+        paragraph.append(line)
+        index += 1
+    flush_paragraph()
+    return blocks
+
+
+def markdown_to_html(value: str | None) -> str:
+    """Converte texto ou markdown simples em HTML para comentários do Plane.
+
+    Escapa HTML cru. Suporta parágrafos, quebra de linha, **negrito**, *itálico*,
+    `código`, listas, títulos (# a ###), links http(s)/mailto e blocos cercados.
+    """
+    raw = (value or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw:
+        return ""
+    parts: list[str] = []
+    for kind, content in _markdown_blocks(raw):
+        if kind == "code":
+            parts.append(f"<pre><code>{html.escape(str(content))}</code></pre>")
+        elif kind == "heading" and isinstance(content, tuple):
+            level, text = content
+            parts.append(f"<h{level}>{_inline(str(text))}</h{level}>")
+        elif kind in {"ul", "ol"} and isinstance(content, list):
+            items = "".join(f"<li>{_inline(str(item))}</li>" for item in content)
+            parts.append(f"<{kind}>{items}</{kind}>")
+        else:
+            parts.append(f"<p>{_inline_breaks(str(content))}</p>")
+    return "".join(parts)
+
+
 def plain_to_html(text: str | None) -> str:
     raw = (text or "").strip()
     if not raw:

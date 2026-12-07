@@ -6,8 +6,19 @@ from typing import Any
 
 import click
 
+from plane_cli.cards import (
+    CardError,
+    description_text,
+    filter_work_items,
+    locate_work_item,
+    present_card,
+    present_comments,
+    resolve_project,
+    resolve_state,
+)
 from plane_cli.client import PlaneAPIError, PlaneClient
 from plane_cli.config import Config, ConfigError, LlmSettings, load_config, resolve_llm
+from plane_cli.html import markdown_to_html
 from plane_cli.llm import (
     LlmError,
     draft_support_demand,
@@ -157,7 +168,7 @@ def draft_support_from_relato(
 
 @click.group()
 def cli() -> None:
-    """Abre demandas de suporte e técnicas no Plane a partir do terminal."""
+    """Plane no terminal: demandas (intake, suporte, técnica) e cards."""
 
 
 @cli.command("projects")
@@ -637,6 +648,203 @@ def tecnica_create(
         raise Abort(str(exc)) from exc
     finally:
         client.close()
+
+
+def _card_calls(callback: Any) -> None:
+    cfg = load_or_abort()
+    try:
+        with client_from(cfg) as client:
+            callback(client)
+    except CardError as exc:
+        raise Abort(str(exc)) from exc
+    except PlaneAPIError as exc:
+        raise Abort(str(exc)) from exc
+
+
+@cli.group("card")
+def card_group() -> None:
+    """Lê, lista, comenta e muda o estado de um card. Não usa LLM."""
+
+
+@card_group.command("ver")
+@click.argument("ref")
+@click.option(
+    "--projeto",
+    default=None,
+    help="Identifier (CONTROLGOV) ou UUID. Opcional na chave; evita varrer projetos quando REF é um UUID.",
+)
+def card_ver(ref: str, projeto: str | None) -> None:
+    """Mostra título, estado, labels, responsáveis, descrição e comentários (JSON)."""
+
+    def run(client: PlaneClient) -> None:
+        project, item = locate_work_item(client, ref, projeto)
+        project_id = str(project["id"])
+        states = client.list_states(project_id)
+        labels = client.list_labels(project_id)
+        comments = client.list_comments(project_id, str(item["id"]))
+        payload = present_card(client, project, item, states=states, labels=labels)
+        payload["description"] = description_text(item)
+        payload["comments"] = present_comments(client, project, item, comments)
+        emit(payload)
+
+    _card_calls(run)
+
+
+@card_group.command("listar")
+@click.argument("projeto")
+@click.option("--estado", default=None, help="Nome do estado, sem diferenciar maiúsculas.")
+@click.option(
+    "--label",
+    "labels",
+    multiple=True,
+    help="Nome ou UUID da label (repetível). O card precisa ter todas.",
+)
+def card_listar(projeto: str, estado: str | None, labels: tuple[str, ...]) -> None:
+    """Lista cards do projeto, com filtro opcional de estado e/ou label (JSON)."""
+
+    def run(client: PlaneClient) -> None:
+        project = resolve_project(client, projeto)
+        project_id = str(project["id"])
+        states = client.list_states(project_id)
+        state = resolve_state(states, estado) if estado else None
+        project_labels = client.list_labels(project_id)
+        label_ids: list[str] = []
+        label_names: list[str] = []
+        if labels:
+            label_ids, label_names = resolve_label_ids(labels, project_labels)
+        matched = filter_work_items(
+            client.list_work_items(project_id),
+            state=state,
+            label_ids=label_ids,
+            label_names=label_names,
+            project_labels=project_labels,
+            states=states,
+        )
+        results = [
+            present_card(client, project, item, states=states, labels=project_labels)
+            for item in matched
+        ]
+        results.sort(key=lambda row: int(row.get("sequence_id") or 0), reverse=True)
+        emit(
+            {
+                "project": {
+                    "id": project.get("id"),
+                    "identifier": project.get("identifier"),
+                    "name": project.get("name"),
+                },
+                "filters": {
+                    "estado": None if state is None else state.get("name"),
+                    "labels": label_names,
+                },
+                "count": len(results),
+                "results": results,
+            }
+        )
+
+    _card_calls(run)
+
+
+@card_group.command("comentar")
+@click.argument("ref")
+@click.option("--body", default=None, help="Texto ou markdown simples do comentário.")
+@click.option(
+    "--body-file",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Arquivo UTF-8 com o texto ou markdown. Prevalece sobre --body.",
+)
+@click.option(
+    "--projeto",
+    default=None,
+    help="Identifier ou UUID. Opcional na chave; útil quando REF é um UUID.",
+)
+@click.option("--dry-run", is_flag=True, help="Mostra o HTML e não cria o comentário no Plane.")
+def card_comentar(
+    ref: str,
+    body: str | None,
+    body_file: str | None,
+    projeto: str | None,
+    dry_run: bool,
+) -> None:
+    """Comenta num card. Devolve o id e a URL do comentário."""
+    if body and body_file:
+        click.echo("Aviso: --body-file prevalece sobre --body.", err=True)
+    text = text_from_options(body, body_file)
+    if not (text or "").strip():
+        raise Abort("Informe --body ou --body-file com o texto do comentário.")
+    comment_html = markdown_to_html(text)
+    if not comment_html.strip():
+        raise Abort("Informe --body ou --body-file com o texto do comentário.")
+
+    def run(client: PlaneClient) -> None:
+        project, item = locate_work_item(client, ref, projeto)
+        project_id = str(project["id"])
+        key = client.issue_key(item, project)
+        if dry_run:
+            click.echo("Dry-run: nenhum comentário foi criado no Plane.", err=True)
+            emit(
+                {
+                    "dry_run": True,
+                    "kind": "comment",
+                    "work_item_id": item.get("id"),
+                    "key": key,
+                    "comment_html": comment_html,
+                }
+            )
+            return
+        comment = client.create_comment(project_id, str(item["id"]), comment_html)
+        comment_id = str(comment.get("id") or "")
+        emit(
+            {
+                "id": comment.get("id"),
+                "url": client.comment_url(project_id, item, comment_id, project),
+                "work_item_id": item.get("id"),
+                "key": key,
+            }
+        )
+
+    _card_calls(run)
+
+
+@card_group.command("estado")
+@click.argument("ref")
+@click.argument("nome")
+@click.option(
+    "--projeto",
+    default=None,
+    help="Identifier ou UUID. Opcional na chave; útil quando REF é um UUID.",
+)
+@click.option("--dry-run", is_flag=True, help="Valida o estado e não altera o card no Plane.")
+def card_estado(ref: str, nome: str, projeto: str | None, dry_run: bool) -> None:
+    """Muda o estado do card pelo nome (sem diferenciar maiúsculas)."""
+
+    def run(client: PlaneClient) -> None:
+        project, item = locate_work_item(client, ref, projeto)
+        project_id = str(project["id"])
+        states = client.list_states(project_id)
+        state = resolve_state(states, nome)
+        labels = client.list_labels(project_id)
+        current = present_card(client, project, item, states=states, labels=labels)
+        if dry_run:
+            click.echo("Dry-run: o estado do card não foi alterado no Plane.", err=True)
+            emit(
+                {
+                    "dry_run": True,
+                    "kind": "estado",
+                    "id": current["id"],
+                    "key": current["key"],
+                    "from": current["state"],
+                    "to": state.get("name"),
+                    "state_id": str(state.get("id") or ""),
+                    "url": current["url"],
+                }
+            )
+            return
+        updated = client.update_work_item(project_id, str(item["id"]), state=str(state["id"]))
+        merged = {**item, **updated, "state": str(state["id"])}
+        emit(present_card(client, project, merged, states=states, labels=labels))
+
+    _card_calls(run)
 
 
 def main() -> None:
