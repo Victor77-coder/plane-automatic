@@ -90,6 +90,25 @@ def parse_issue_key(value: str) -> tuple[str, int] | None:
     return None
 
 
+def label_names_from(item: dict[str, Any], project_labels: list[dict[str, Any]]) -> list[str]:
+    labels = item.get("labels") or item.get("label_details") or []
+    by_id = {str(label.get("id")): str(label.get("name") or "") for label in project_labels}
+    names: list[str] = []
+    for label in labels:
+        if isinstance(label, dict):
+            name = label.get("name")
+            if name:
+                names.append(str(name))
+                continue
+            label_id = str(label.get("id") or "")
+        else:
+            label_id = str(label)
+        name = by_id.get(label_id)
+        if name:
+            names.append(name)
+    return names
+
+
 def _results(data: Any) -> list[dict[str, Any]]:
     if isinstance(data, list):
         return data
@@ -289,11 +308,14 @@ class PlaneClient:
             raise last_error
         raise PlaneAPIError("Falha ao chamar a API de work items.")
 
-    def _paginate(self, path: str) -> list[dict[str, Any]]:
+    def _paginate(
+        self, path: str, *, extra_params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         cursor: str | None = None
+        base = dict(extra_params or {})
         while True:
-            params: dict[str, Any] = {"per_page": 100}
+            params: dict[str, Any] = {**base, "per_page": 100}
             if cursor:
                 params["cursor"] = cursor
             data = self._get(path, params=params)
@@ -500,14 +522,96 @@ class PlaneClient:
                 return str(item["id"])
         return None
 
-    def _list_work_items(self, project_id: str) -> list[dict[str, Any]]:
+    def _list_work_items(
+        self, project_id: str, *, extra_params: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
         try:
-            return self._paginate(self._project_path(project_id, f"{self._item_segment}/"))
+            return self._paginate(
+                self._project_path(project_id, f"{self._item_segment}/"),
+                extra_params=extra_params,
+            )
         except PlaneAPIError as exc:
             if exc.status_code != 404 or self._item_segment == "issues":
                 raise
             self._item_segment = "issues"
-            return self._paginate(self._project_path(project_id, "issues/"))
+            return self._paginate(
+                self._project_path(project_id, "issues/"),
+                extra_params=extra_params,
+            )
+
+    def list_work_items(self, project_id: str) -> list[dict[str, Any]]:
+        """Lista os work items do projeto.
+
+        Pede ``expand=labels,assignees`` (API v1). Se a instância rejeitar o
+        expand com 400, repete a listagem sem ele. Estado continua como UUID
+        e é resolvido à parte por ``list_states``.
+        """
+        try:
+            return self._list_work_items(
+                project_id, extra_params={"expand": "labels,assignees"}
+            )
+        except PlaneAPIError as exc:
+            if exc.status_code != 400:
+                raise
+            return self._list_work_items(project_id)
+
+    def _paginate_item(
+        self,
+        project_id: str,
+        rest: str,
+        *,
+        extra_params: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        segments = [self._item_segment]
+        if self._item_segment != "issues":
+            segments.append("issues")
+        last_error: PlaneAPIError | None = None
+        for segment in segments:
+            path = self._project_path(project_id, f"{segment}/{rest.lstrip('/')}")
+            try:
+                data = self._paginate(path, extra_params=extra_params)
+            except PlaneAPIError as exc:
+                if exc.status_code == 404:
+                    last_error = exc
+                    continue
+                raise
+            self._item_segment = segment
+            return data
+        if last_error:
+            raise last_error
+        raise PlaneAPIError("Falha ao chamar a API de work items.")
+
+    def list_comments(self, project_id: str, work_item_id: str) -> list[dict[str, Any]]:
+        """Lista comentários do work item.
+
+        GET /api/v1/workspaces/{slug}/projects/{id}/work-items/{item}/comments/
+        Em 404, tenta /issues/{item}/comments/ (rota antiga da mesma API v1).
+        """
+        rest = f"{work_item_id}/comments/"
+        try:
+            return self._paginate_item(project_id, rest, extra_params={"expand": "actor"})
+        except PlaneAPIError as exc:
+            if exc.status_code != 400:
+                raise
+            return self._paginate_item(project_id, rest)
+
+    def create_comment(
+        self, project_id: str, work_item_id: str, comment_html: str
+    ) -> dict[str, Any]:
+        """Cria um comentário com HTML.
+
+        POST .../work-items/{item}/comments/ body ``{"comment_html": "..."}``.
+        Em 404, ``_try_item_paths`` repete em /issues/{item}/comments/.
+        """
+        data = self._try_item_paths(
+            "POST",
+            project_id,
+            f"{work_item_id}/comments/",
+            json={"comment_html": comment_html},
+        )
+        if not isinstance(data, dict) or not data.get("id"):
+            raise PlaneAPIError("A API não retornou o comentário criado.", body=data)
+        return data
 
     def create_intake(
         self,
@@ -585,6 +689,11 @@ class PlaneClient:
         work_item_id: str,
         **fields: Any,
     ) -> dict[str, Any]:
+        """PATCH .../work-items/{id}/ (fallback /issues/{id}/).
+
+        O estado entra como UUID no campo ``state``, o mesmo usado em
+        ``create_work_item``.
+        """
         data = self._try_item_paths(
             "PATCH",
             project_id,
@@ -718,22 +827,16 @@ class PlaneClient:
         )
 
     def label_names(self, item: dict[str, Any], project_labels: list[dict[str, Any]]) -> list[str]:
-        labels = item.get("labels") or item.get("label_details") or []
-        by_id = {str(label.get("id")): str(label.get("name") or "") for label in project_labels}
-        names: list[str] = []
-        for label in labels:
-            if isinstance(label, dict):
-                name = label.get("name")
-                if name:
-                    names.append(str(name))
-                    continue
-                label_id = str(label.get("id") or "")
-            else:
-                label_id = str(label)
-            name = by_id.get(label_id)
-            if name:
-                names.append(name)
-        return names
+        return label_names_from(item, project_labels)
+
+    def comment_url(
+        self,
+        project_id: str,
+        item: dict[str, Any],
+        comment_id: str,
+        project: dict[str, Any] | None = None,
+    ) -> str:
+        return f"{self.work_item_url(project_id, item, project)}#comment-{comment_id}"
 
     def summarize(self, project_id: str, item: dict[str, Any], project: dict[str, Any] | None = None) -> dict[str, Any]:
         return {
